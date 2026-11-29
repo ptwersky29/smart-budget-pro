@@ -313,6 +313,8 @@ def build_router() -> APIRouter:
             logger.exception("Full report generation failed for user %s: %s", user.get("user_id"), e)
             raise HTTPException(500, "Report generation failed. Please try again.")
 
+    from period_reports import router as period_router
+    router.include_router(period_router)
     return router
 
 

@@ -137,7 +137,7 @@ function migrateLegacyCache() {
 }
 
 function cacheOfflineResponse(config, data) {
-  if (isPublicDemo()) return;
+  if (isPublicDemo() || config?.responseType === "blob") return;
   // Never persist brokerage balances to localStorage / the offline cache.
   if (String(config?.url || "").startsWith("/trading212/")) return;
   if (config?.method?.toLowerCase() !== "get" || !config?.url) return;
@@ -150,7 +150,7 @@ function cacheOfflineResponse(config, data) {
 }
 
 function getOfflineResponse(config) {
-  if (!storageAvailable()) return null;
+  if (!storageAvailable() || config?.responseType === "blob") return null;
   if (String(config?.url || "").startsWith("/trading212/")) return null;
   try {
     const raw = localStorage.getItem(offlineStorageKey(config?.url, config?.params));

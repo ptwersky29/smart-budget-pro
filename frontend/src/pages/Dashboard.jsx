@@ -25,6 +25,7 @@ import { useCategories } from "../contexts/CategoriesContext";
 import { useActions } from "../contexts/ActionContext";
 import { Button } from "../components/ui/button";
 import Skeleton from "../components/ui/Skeleton";
+import DownloadReportDialog from "../components/DownloadReportDialog";
 import {
   EmptyPanel,
   StatCard,
@@ -280,6 +281,7 @@ export default function Dashboard() {
 
       {staleNotice}
 
+      <div className="flex justify-end"><DownloadReportDialog /></div>
       <ReferenceBalanceHero balance={balance} accounts={accounts} income={income} spend={spend}
         budgets={budgets} onRefresh={()=>loadAll(true)} refreshing={refreshing}
         onAssistant={()=>openAssistant()} />
