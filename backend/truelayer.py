@@ -218,7 +218,7 @@ async def _get_valid_token(session, conn: BankConnection, rejected_token: str | 
             and (rejected_token is None or _decrypt(conn.access_token) != rejected_token)
         )
 
-    if _usable():
+    if conn.access_token and _usable():
         return _decrypt(conn.access_token)
 
     # Multiple accounts from one consent share rotating refresh tokens.
@@ -233,7 +233,7 @@ async def _get_valid_token(session, conn: BankConnection, rejected_token: str | 
             .execution_options(populate_existing=True)
         )
         siblings = result.scalars().all()
-        if _usable():
+        if conn.access_token and _usable():
             token = _decrypt(conn.access_token)
             await session.commit()
             return token
@@ -325,7 +325,12 @@ async def _refresh_access_token(refresh_token: str, session) -> dict:
     async with httpx.AsyncClient(timeout=30.0) as client:
         r = await client.post(cfg["token_url"], data=data, headers={"Content-Type": "application/x-www-form-urlencoded"})
     if r.status_code != 200:
-        raise RuntimeError(f"Refresh failed: {r.status_code} {r.text[:300]}")
+        try:
+            code = r.json().get("error", "")
+        except (ValueError, AttributeError):
+            code = ""
+        safe_code = code if code in ("invalid_grant", "invalid_client", "invalid_refresh_token", "unauthorized_client", "temporarily_unavailable", "invalid_request") else "unknown_error"
+        raise RuntimeError(f"Refresh failed: {r.status_code} {safe_code}")
     return r.json()
 
 
