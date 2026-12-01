@@ -274,15 +274,17 @@ async def get_current_user(request: Request) -> dict:
             try:
                 payload = pyjwt.decode(token_str, _require_jwt_secret(), algorithms=[JWT_ALGORITHM])
                 if payload.get("type") == "access":
+                    # One database round trip for authentication and revocation.
+                    revoked = select(TokenBlacklist.jti).where(
+                        TokenBlacklist.jti == payload.get("jti", "")
+                    ).exists()
                     result = await session.execute(
-                        select(TokenBlacklist).where(TokenBlacklist.jti == payload.get("jti", ""))
+                        select(User, revoked).where(User.user_id == payload["sub"])
                     )
-                    if result.scalar_one_or_none():
+                    row = result.one_or_none()
+                    if row is not None and row[1]:
                         raise HTTPException(401, "Token revoked")
-                    result = await session.execute(
-                        select(User).where(User.user_id == payload["sub"])
-                    )
-                    user = result.scalar_one_or_none()
+                    user = row[0] if row is not None else None
                     if user:
                         if _token_issued_before_password_change(payload, user):
                             raise HTTPException(401, "Token expired by password change")
