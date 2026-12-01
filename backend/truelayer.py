@@ -107,6 +107,8 @@ async def _tl_config_from_db(session=None) -> dict:
     client_id = await _get("client_id", "TRUELAYER_CLIENT_ID")
     client_secret = await _get("client_secret", "TRUELAYER_CLIENT_SECRET")
     redirect_uri = await _get("redirect_uri", "TRUELAYER_REDIRECT_URI")
+    if not redirect_uri and os.environ.get("RENDER_EXTERNAL_URL"):
+        redirect_uri = os.environ["RENDER_EXTERNAL_URL"].rstrip("/") + "/api/truelayer/callback"
 
     if env == "live":
         return {
@@ -204,7 +206,7 @@ async def _is_configured(session=None) -> bool:
 
 # ── TrueLayer API calls with auto-refresh ────────────────────────────────
 
-async def _get_valid_token(session, conn: BankConnection) -> str:
+async def _get_valid_token(session, conn: BankConnection, rejected_token: str | None = None) -> str:
     def _usable() -> bool:
         expiry = conn.expires_at
         if expiry and expiry.tzinfo is None:
@@ -212,29 +214,52 @@ async def _get_valid_token(session, conn: BankConnection) -> str:
         return bool(
             expiry and expiry > datetime.now(timezone.utc) + timedelta(minutes=5)
             and conn.access_token
+            and (rejected_token is None or _decrypt(conn.access_token) != rejected_token)
         )
 
-    if conn.access_token and _usable():
+    if _usable():
         return _decrypt(conn.access_token)
 
-    lock = _token_refresh_locks.setdefault(conn.connection_id, asyncio.Lock())
+    # Multiple accounts from one consent share rotating refresh tokens.
+    # Serialize per user, including across processes via ordered database locks.
+    lock = _token_refresh_locks.setdefault(conn.user_id, asyncio.Lock())
     async with lock:
-        # Another request may already have rotated the refresh token.
-        # Reload from the database under this lock before deciding to refresh.
-        await session.refresh(conn)
-        if conn.access_token and _usable():
-            return _decrypt(conn.access_token)
+        result = await session.execute(
+            select(BankConnection).where(
+                BankConnection.user_id == conn.user_id,
+                BankConnection.provider == "truelayer",
+            ).order_by(BankConnection.connection_id).with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        siblings = result.scalars().all()
+        if _usable():
+            token = _decrypt(conn.access_token)
+            await session.commit()
+            return token
         if not conn.refresh_token:
             raise HTTPException(401, "Token expired and no refresh token available — reconnect your bank")
-        token_data = await _refresh_access_token(_decrypt(conn.refresh_token), session)
+        previous_refresh = _decrypt(conn.refresh_token)
+        if not previous_refresh:
+            raise HTTPException(401, "Token expired and no refresh token available — reconnect your bank")
+        same_consent = [conn]
+        for sibling in siblings:
+            if sibling.connection_id == conn.connection_id or not sibling.refresh_token:
+                continue
+            try:
+                if hmac.compare_digest(_decrypt(sibling.refresh_token), previous_refresh):
+                    same_consent.append(sibling)
+            except (ValueError, TypeError):
+                continue
+        token_data = await _refresh_access_token(previous_refresh, session)
         encrypted_access = _encrypt(token_data["access_token"])
-        conn.access_token = encrypted_access
         refreshed = _token_value(token_data.get("refresh_token"))
-        if refreshed:
-            conn.refresh_token = _encrypt(refreshed)
-        conn.expires_at = datetime.now(timezone.utc) + timedelta(
-            seconds=token_data.get("expires_in", 3600)
-        )
+        encrypted_refresh = _encrypt(refreshed) if refreshed else None
+        expiry = datetime.now(timezone.utc) + timedelta(seconds=token_data.get("expires_in", 3600))
+        for sibling in same_consent:
+            sibling.access_token = encrypted_access
+            if encrypted_refresh:
+                sibling.refresh_token = encrypted_refresh
+            sibling.expires_at = expiry
         await session.commit()
         return _decrypt(encrypted_access)
 
@@ -248,8 +273,7 @@ async def _tl_get(session, conn: BankConnection, path: str, params: dict | None 
             async with httpx.AsyncClient(timeout=30.0) as client:
                 r = await client.get(url, headers={"Authorization": f"Bearer {token}"}, params=params)
             if r.status_code == 401 and attempt < MAX_RETRIES - 1:
-                conn.expires_at = datetime.now(timezone.utc)
-                token = await _get_valid_token(session, conn)
+                token = await _get_valid_token(session, conn, rejected_token=token)
                 continue
             if r.status_code == 429:
                 wait = 2 ** attempt
@@ -422,6 +446,8 @@ async def _recover_connection(session, conn: BankConnection) -> bool:
                 return True
         except Exception as exc:
             last_error = exc
+            if is_reauth_error(exc):
+                break
 
     if last_error:
         conn.status = "reconnect_required" if is_reauth_error(last_error) else "error"
@@ -439,7 +465,7 @@ def _eligible_for_background_recovery(conn: BankConnection) -> bool:
         return False
     # Retry temporary failures after 15 min, but avoid repeatedly probing
     # genuinely revoked bank authorisations every five minutes.
-    interval = timedelta(hours=6) if conn.status == "reconnect_required" else timedelta(minutes=15)
+    interval = timedelta(hours=24) if conn.status == "reconnect_required" else timedelta(minutes=15)
     last = conn.last_error_at
     if last is not None:
         if last.tzinfo is None:
