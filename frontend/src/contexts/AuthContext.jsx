@@ -35,6 +35,7 @@ export const AuthProvider = ({ children }) => {
   const [connection, setConnection] = useState("online");
   const mountedRef = useRef(true);
   const retryRef = useRef(null);
+  const authGeneration = useRef(0);
 
   const stripTokens = useCallback((payload) => {
     if (!payload) return payload;
@@ -61,9 +62,10 @@ export const AuthProvider = ({ children }) => {
       if (mountedRef.current) { setUser(DEMO_USER); setLoading(false); }
       return;
     }
+    const generation = authGeneration.current;
     try {
       const { data } = await api.get("/auth/me", { _skipRetry: true });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || generation !== authGeneration.current) return;
       const profile = stripTokens(data);
       saveOfflineProfile(profile);
       setUser(profile);
@@ -71,7 +73,7 @@ export const AuthProvider = ({ children }) => {
       setLoading(false);
       return;
     } catch (error) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || generation !== authGeneration.current) return;
       if (isUnauthorized(error)) {
         clearTokens();
         setUser(false);
@@ -116,7 +118,9 @@ export const AuthProvider = ({ children }) => {
   }, [checkAuth, syncTokensFromLocation]);
 
   const login = useCallback(async (email, password, rememberMe = false) => {
-    const { data } = await api.post("/auth/login", { email, password, remember_me: rememberMe });
+    const { data } = await api.post("/auth/login", { email: email.trim().toLowerCase(), password, remember_me: rememberMe });
+    authGeneration.current += 1;
+    if (retryRef.current) { clearTimeout(retryRef.current); retryRef.current = null; }
     if (data?.access_token) setToken("access_token", data.access_token, rememberMe);
     if (data?.refresh_token) setToken("refresh_token", data.refresh_token, rememberMe);
     const profile = stripTokens(data);
@@ -130,6 +134,8 @@ export const AuthProvider = ({ children }) => {
 
   const register = useCallback(async (payload) => {
     const { data } = await api.post("/auth/register", payload);
+    authGeneration.current += 1;
+    if (retryRef.current) { clearTimeout(retryRef.current); retryRef.current = null; }
     if (data?.access_token) setToken("access_token", data.access_token, true);
     if (data?.refresh_token) setToken("refresh_token", data.refresh_token, true);
     const profile = stripTokens(data);
@@ -161,6 +167,8 @@ export const AuthProvider = ({ children }) => {
       window.location.assign("/");
       return;
     }
+    authGeneration.current += 1;
+    if (retryRef.current) { clearTimeout(retryRef.current); retryRef.current = null; }
     try { await api.post("/auth/logout"); } catch { /* server logout best-effort */ }
     clearTokens();
     api.clearOfflineCache();
