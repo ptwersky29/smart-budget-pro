@@ -268,14 +268,18 @@ async def _ai_parse_statement(text: str, session=None, user_id: str | None = Non
         "You are a precise UK bank statement parser. Always output valid JSON only.",
         PARSE_PROMPT + text[:MAX_CHARS_TO_AI],
         model="openrouter/free",
-        json_mode=False,
+        max_tokens=16384,
+        json_mode=True,
     )
     if session and user_id:
         await track_ai_usage(session, user_id, provider, model, pt, ct, cost, endpoint="statement_parse")
     if not raw or not raw.strip():
         raise RuntimeError("AI returned empty response")
     try:
-        return llm_parse(raw)
+        parsed = llm_parse(raw)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("transactions"), list):
+            raise ValueError("Missing transaction list")
+        return parsed
     except ValueError as e:
         raise RuntimeError(f"AI JSON parse failed: {e}")
 
@@ -509,9 +513,11 @@ def build_router() -> APIRouter:
                 parsed = await _ai_parse_statement(text, session, user["user_id"])
             except Exception as e:
                 logger.error(f"ai parse failed: {e}")
-                raise HTTPException(500, f"AI parsing failed: {str(e)[:200]}")
+                raise HTTPException(503, "Statement extraction is temporarily unavailable. Please retry shortly. No transactions were imported.")
 
             txs = parsed.get("transactions", []) or []
+            if not txs:
+                raise HTTPException(422, "No transactions could be extracted. Check that the statement contains readable transaction text.")
             if not isinstance(txs, list):
                 raise HTTPException(422, "Statement parser returned an invalid transaction list")
             if len(txs) > 200:
