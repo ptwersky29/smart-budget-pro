@@ -20,7 +20,9 @@ export default function AuthCallback() {
           try {
             const { data: me } = await api.get("/auth/me");
             setUser(me);
-            navigate(me.onboarded ? "/dashboard" : "/onboarding", { replace: true });
+            const setup = sessionStorage.getItem("penni.password-setup-return") === "1";
+            sessionStorage.removeItem("penni.password-setup-return");
+            navigate(setup && me.google_password_setup_available ? "/settings?section=account" : me.onboarded ? "/dashboard" : "/onboarding", { replace: true });
             return;
           } catch {
             // Stored auth was stale; continue to the normal failure path.
@@ -59,7 +61,9 @@ export default function AuthCallback() {
           const { data: me } = await api.get("/auth/me");
           setUser(me);
           toast.success("Welcome back!");
-          navigate(me.onboarded ? "/dashboard" : "/onboarding", { replace: true });
+          const setup = sessionStorage.getItem("penni.password-setup-return") === "1";
+            sessionStorage.removeItem("penni.password-setup-return");
+            navigate(setup && me.google_password_setup_available ? "/settings?section=account" : me.onboarded ? "/dashboard" : "/onboarding", { replace: true });
         } catch {
           toast.error("Login failed. Please try again.");
           navigate("/login?error=token_validation_failed", { replace: true });

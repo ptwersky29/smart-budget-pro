@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { api } from "../../lib/api";
+import { api, BACKEND_URL, formatApiError } from "../../lib/api";
 import { useAuth } from "../../contexts/AuthContext";
 import { toast } from "sonner";
 import {
@@ -12,7 +12,7 @@ import { Label } from "../ui/label";
 import ConfirmModal from "../ui/ConfirmModal";
 
 export default React.memo(function AccountSettings() {
-  const { user, refresh } = useAuth();
+  const { user, logout } = useAuth();
   const [subscription, setSubscription] = useState(null);
   const [portalBusy, setPortalBusy] = useState(false);
   const [cancelBusy, setCancelBusy] = useState(false);
@@ -20,6 +20,8 @@ export default React.memo(function AccountSettings() {
 
   const [pwForm, setPwForm] = useState({ current_password: "", new_password: "", confirm_password: "" });
   const [pwBusy, setPwBusy] = useState(false);
+  const [googleSetup, setGoogleSetup] = useState(false);
+  const setupAvailable = Boolean(user?.google_password_setup_available);
 
   const loadSubscription = useCallback(async () => {
     try {
@@ -58,13 +60,15 @@ export default React.memo(function AccountSettings() {
     }
     setPwBusy(true);
     try {
-      await api.post("/auth/change-password", {
+      await api.post(googleSetup ? "/auth/set-google-password" : "/auth/change-password", {
         current_password: pwForm.current_password,
         new_password: pwForm.new_password,
       });
-      toast.success("Password updated");
+      toast.success("Password updated. Please sign in with your new password.");
       setPwForm({ current_password: "", new_password: "", confirm_password: "" });
-    } catch { toast.error("Could not change password"); }
+      await logout();
+      window.location.assign("/login");
+    } catch (error) { toast.error(formatApiError(error.response?.data?.detail) || "Could not change password"); }
     finally { setPwBusy(false); }
   };
 
@@ -92,14 +96,21 @@ export default React.memo(function AccountSettings() {
 
       {/* Security */}
       <SectionCard eyebrow="Account" title="Security" description="Update your password and manage security.">
+        {user?.google_linked && <div className="mb-4 space-y-2">
+          <p className="text-sm text-muted-foreground">Signed up with Google? You can create a Penni password for the same email without changing your Google password.</p>
+          <Button type="button" variant="outlinePill" size="pill" onClick={() => {
+            if (setupAvailable) setGoogleSetup(v => !v);
+            else { sessionStorage.setItem("penni.password-setup-return", "1"); window.location.assign(`${BACKEND_URL}/api/auth/google`); }
+          }}>{googleSetup ? "Use current password instead" : setupAvailable ? "Set password using Google" : "Verify with Google to set password"}</Button>
+        </div>}
         <form onSubmit={changePassword} className="space-y-4">
-          <div className="grid sm:grid-cols-3 gap-3">
-            <div>
+          <div className={`grid gap-3 ${googleSetup ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>
+            {!googleSetup && <div>
               <Label className="label-overline">Current Password</Label>
               <Input type="password" required value={pwForm.current_password}
                 onChange={(e) => setPwForm({ ...pwForm, current_password: e.target.value })}
                 className="mt-1 w-full" placeholder="••••••••" />
-            </div>
+            </div>}
             <div>
               <Label className="label-overline">New Password</Label>
               <Input type="password" required value={pwForm.new_password}
@@ -116,7 +127,7 @@ export default React.memo(function AccountSettings() {
             </div>
           </div>
           <Button variant="primary" size="pill" disabled={pwBusy}>
-            <Save className="h-4 w-4" /> {pwBusy ? "Updating…" : "Update Password"}
+            <Save className="h-4 w-4" /> {pwBusy ? "Updating…" : googleSetup ? "Set Penni password" : "Update Password"}
           </Button>
         </form>
       </SectionCard>
