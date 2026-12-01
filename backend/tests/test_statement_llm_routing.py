@@ -48,9 +48,10 @@ def test_explicit_openrouter_model_is_not_sent_to_gemini(monkeypatch):
     assert client.post.call_args.kwargs["json"]["model"] == "openai/gpt-4o-mini"
 
 
-def test_statement_retries_empty_success_response():
+def test_statement_retries_empty_success_response(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     empty = ("", "openrouter", "openrouter/free", 1, 0, 0.0)
-    valid = ('{"currency":"GBP","transactions":[{"amount":-12.5}]}',
+    valid = ('{"currency":"GBP","transactions":[{"date":"2026-12-01","description":"Synthetic purchase","amount":-12.5}]}',
              "openrouter", "openrouter/free", 1, 2, 0.0)
     with patch.object(llm, "call_llm", new_callable=AsyncMock, side_effect=[empty, valid]) as provider:
         parsed = asyncio.run(_ai_parse_statement("synthetic statement"))
@@ -58,7 +59,8 @@ def test_statement_retries_empty_success_response():
     assert provider.await_count == 2
 
 
-def test_statement_does_not_accept_two_empty_responses():
+def test_statement_does_not_accept_two_empty_responses(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     empty = ("", "openrouter", "openrouter/free", 1, 0, 0.0)
     with patch.object(llm, "call_llm", new_callable=AsyncMock, return_value=empty) as provider:
         with pytest.raises(RuntimeError, match="failed after retry"):
