@@ -91,6 +91,19 @@ _handler.setFormatter(JsonFormatter() if os.environ.get("JSON_LOG") else logging
 logging.basicConfig(level=logging.INFO, handlers=[_handler])
 logger = logging.getLogger("financeai")
 
+
+class RedactedAccessLogFilter(logging.Filter):
+    """Keep routes/statuses useful without logging OAuth codes or query data."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(RedactedAccessLogFilter())
+
 SENTRY_DSN = os.environ.get("SENTRY_DSN")
 if SENTRY_DSN:
     try:
@@ -142,7 +155,7 @@ async def root():
     return {"app": "FinanceAI", "status": "online"}
 
 
-@api.get("/health")
+@api.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     """Database-free liveness probe for uptime monitors and backend warm-up."""
     stripe_vars = [
