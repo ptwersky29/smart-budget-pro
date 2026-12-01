@@ -1,4 +1,5 @@
 """Statement upload + AI-parsed transactions (CSV / PDF)."""
+import asyncio
 import csv
 import io
 import json
@@ -8,6 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import httpx
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel
 from pypdf import PdfReader
@@ -264,24 +266,35 @@ def _csv_to_text(content: bytes) -> str:
 async def _ai_parse_statement(text: str, session=None, user_id: str | None = None) -> dict:
     from llm import call_llm, track_ai_usage
     from llm import parse_json as llm_parse
-    raw, provider, model, pt, ct, cost = await call_llm(
-        "You are a precise UK bank statement parser. Always output valid JSON only.",
-        PARSE_PROMPT + text[:MAX_CHARS_TO_AI],
-        model="openrouter/free",
-        max_tokens=16384,
-        json_mode=True,
-    )
-    if session and user_id:
-        await track_ai_usage(session, user_id, provider, model, pt, ct, cost, endpoint="statement_parse")
-    if not raw or not raw.strip():
-        raise RuntimeError("AI returned empty response")
-    try:
-        parsed = llm_parse(raw)
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("transactions"), list):
-            raise ValueError("Missing transaction list")
+
+    # Retry an empty, malformed or timed-out provider result once. No draft or
+    # transactions are created until a complete structured response is received.
+    for attempt in range(2):
+        try:
+            raw, provider, model, pt, ct, cost = await asyncio.wait_for(
+                call_llm(
+                    "You are a precise UK bank statement parser. Always output valid JSON only.",
+                    PARSE_PROMPT + text[:MAX_CHARS_TO_AI],
+                    model="openrouter/free",
+                    max_tokens=16384,
+                    json_mode=True,
+                ),
+                timeout=70,
+            )
+            if not raw or not raw.strip():
+                raise RuntimeError("AI returned empty response")
+            parsed = llm_parse(raw)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("transactions"), list):
+                raise ValueError("Missing transaction list")
+        except (RuntimeError, ValueError, TimeoutError, httpx.HTTPError) as exc:
+            logger.warning("Statement extraction attempt %s failed: %s", attempt + 1, type(exc).__name__)
+            if attempt == 1:
+                raise RuntimeError("AI statement extraction failed after retry") from exc
+            continue
+        if session and user_id:
+            await track_ai_usage(session, user_id, provider, model, pt, ct, cost, endpoint="statement_parse")
         return parsed
-    except ValueError as e:
-        raise RuntimeError(f"AI JSON parse failed: {e}")
+    raise RuntimeError("AI statement extraction failed")
 
 
 CATEGORISE_KEYWORDS = {
