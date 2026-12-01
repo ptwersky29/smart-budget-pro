@@ -3,8 +3,10 @@ import asyncio
 from unittest.mock import AsyncMock, patch
 
 import httpx
+import pytest
 
 import llm
+from statements import _ai_parse_statement
 
 
 def test_free_alias_uses_configured_gemini_model(monkeypatch):
@@ -44,3 +46,21 @@ def test_explicit_openrouter_model_is_not_sent_to_gemini(monkeypatch):
             asyncio.run(llm.call_llm("system", "synthetic", model="openai/gpt-4o-mini"))
     google.assert_not_called()
     assert client.post.call_args.kwargs["json"]["model"] == "openai/gpt-4o-mini"
+
+
+def test_statement_retries_empty_success_response():
+    empty = ("", "openrouter", "openrouter/free", 1, 0, 0.0)
+    valid = ('{"currency":"GBP","transactions":[{"amount":-12.5}]}',
+             "openrouter", "openrouter/free", 1, 2, 0.0)
+    with patch.object(llm, "call_llm", new_callable=AsyncMock, side_effect=[empty, valid]) as provider:
+        parsed = asyncio.run(_ai_parse_statement("synthetic statement"))
+    assert parsed["transactions"][0]["amount"] == -12.5
+    assert provider.await_count == 2
+
+
+def test_statement_does_not_accept_two_empty_responses():
+    empty = ("", "openrouter", "openrouter/free", 1, 0, 0.0)
+    with patch.object(llm, "call_llm", new_callable=AsyncMock, return_value=empty) as provider:
+        with pytest.raises(RuntimeError, match="failed after retry"):
+            asyncio.run(_ai_parse_statement("synthetic statement"))
+    assert provider.await_count == 2
