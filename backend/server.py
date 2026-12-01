@@ -206,7 +206,9 @@ async def ready():
 @api.get("/csrf-token")
 async def csrf_token(response: Response):
     token = generate_csrf_token()
-    response.set_cookie("csrf_token", token, httponly=True, samesite="lax", path="/")
+    secure = auth._cookie_secure()
+    response.set_cookie("csrf_token", token, httponly=True, secure=secure,
+                        samesite="none" if secure else "lax", path="/")
     return {"csrf_token": token}
 
 
