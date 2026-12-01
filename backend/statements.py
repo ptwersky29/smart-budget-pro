@@ -243,14 +243,16 @@ class SaveIn(BaseModel):
     statement_id: str
 
 
-def _pdf_to_text(content: bytes) -> str:
+def _pdf_to_text(content: bytes, *, layout: bool = False) -> str:
     reader = PdfReader(io.BytesIO(content))
     parts = []
     for page in reader.pages:
         try:
-            parts.append(page.extract_text() or "")
+            extracted = page.extract_text(extraction_mode="layout") if layout else page.extract_text()
+            parts.append(extracted or "")
         except Exception as e:
-            logger.warning(f"pdf page extract failed: {e}")
+            logger.warning("PDF page extraction failed: %s", type(e).__name__)
+            raise ValueError("Could not extract all PDF pages") from e
     return "\n".join(parts)
 
 
@@ -266,12 +268,16 @@ def _csv_to_text(content: bytes) -> str:
 
 
 async def _ai_parse_statement(text: str, session=None, user_id: str | None = None) -> dict:
-    from llm import call_llm, track_ai_usage
+    from llm import LLMProviderError, call_llm, track_ai_usage
     from llm import parse_json as llm_parse
 
-    # Use a configurable explicit model first, with a free-only fallback.
-    models = (os.environ.get("STATEMENT_AI_MODEL", "google/gemma-4-26b-a4b-it:free"), "openrouter/free")
-    for attempt, model_name in enumerate(models):
+    # Explicit structured-output model, then a distinct free router. Prefer
+    # direct Gemini only if an administrator has already configured its key.
+    primary = os.environ.get("STATEMENT_AI_MODEL", "").strip() or "openai/gpt-oss-120b:free"
+    models = [(primary, "openrouter"), ("openrouter/free", "openrouter")]
+    if os.environ.get("GEMINI_API_KEY"):
+        models.insert(0, (os.environ.get("GEMINI_MODEL", "").strip() or "gemini-2.5-flash-lite", "google"))
+    for attempt, (model_name, provider_hint) in enumerate(models):
         try:
             raw, provider, model, pt, ct, cost = await asyncio.wait_for(
                 call_llm(
@@ -281,17 +287,32 @@ async def _ai_parse_statement(text: str, session=None, user_id: str | None = Non
                     max_tokens=8192,
                     temperature=0,
                     json_mode=True,
+                    provider_hint=provider_hint,
+                    strict_parameters=True,
+                    retry_rate_limit=False,
                 ),
                 timeout=45,
             )
             if not raw or not raw.strip():
                 raise RuntimeError("AI returned empty response")
             parsed = llm_parse(raw)
-            if not isinstance(parsed, dict) or not isinstance(parsed.get("transactions"), list):
-                raise ValueError("Missing transaction list")
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("transactions"), list) or not parsed["transactions"]:
+                raise ValueError("Missing or empty transaction list")
+            if parsed.get("currency", "GBP") not in ("GBP", "USD", "EUR"):
+                raise ValueError("Unsupported statement currency")
+            if len(parsed["transactions"]) > 200:
+                raise ValueError("Too many transactions")
+            for row in parsed["transactions"]:
+                if not isinstance(row, dict) or not isinstance(row.get("description"), str) or not row["description"].strip():
+                    raise ValueError("Missing description")
+                datetime.strptime(str(row.get("date", "")), "%Y-%m-%d")
+                amount = row.get("amount")
+                if isinstance(amount, bool) or not isinstance(amount, (int, float)) or not math.isfinite(amount) or amount == 0:
+                    raise ValueError("Invalid transaction amount")
         except (RuntimeError, ValueError, TimeoutError, httpx.HTTPError) as exc:
-            logger.warning("Statement extraction attempt %s failed: %s", attempt + 1, type(exc).__name__)
-            if attempt == 1:
+            reason = exc.reason if isinstance(exc, LLMProviderError) else type(exc).__name__
+            logger.warning("Statement extraction attempt %s failed: model=%s reason=%s", attempt + 1, model_name, reason)
+            if attempt == len(models) - 1:
                 raise RuntimeError("AI statement extraction failed after retry") from exc
             continue
         if session and user_id:
@@ -509,7 +530,7 @@ def build_router() -> APIRouter:
             if fname.endswith(".pdf") or (file.content_type or "").endswith("pdf"):
                 kind = "pdf"
                 try:
-                    text = _pdf_to_text(content)
+                    text = await asyncio.to_thread(_pdf_to_text, content)
                 except Exception as e:
                     raise HTTPException(400, f"Could not read PDF: {e}")
             elif fname.endswith(".csv") or (file.content_type or "").endswith("csv"):
@@ -525,13 +546,22 @@ def build_router() -> APIRouter:
                 raise HTTPException(422, "Statement is too long for safe extraction; split it into smaller files. No transactions were imported.")
 
             parsed = parse_csv_locally(content) if kind == "csv" else parse_pdf_locally(text)
+            if parsed is None and kind == "pdf":
+                try:
+                    layout_text = await asyncio.to_thread(_pdf_to_text, content, layout=True)
+                    parsed = parse_pdf_locally(layout_text)
+                    if parsed is None and len(layout_text) <= MAX_CHARS_TO_AI and layout_text.strip():
+                        text = layout_text
+                except Exception as exc:
+                    logger.warning("PDF layout extraction unavailable: %s", type(exc).__name__)
             source = "local" if parsed is not None else "ai"
+            logger.info("Statement extraction: format=%s local_match=%s text_chars=%s", kind, parsed is not None, len(text))
             try:
                 if parsed is None:
                     parsed = await _ai_parse_statement(text, session, user["user_id"])
             except Exception as e:
-                logger.error(f"ai parse failed: {e}")
-                raise HTTPException(503, "Statement extraction is temporarily unavailable. Please retry shortly. No transactions were imported.")
+                logger.warning("Statement extraction unavailable: %s", type(e).__name__)
+                raise HTTPException(503, {"code": "statement_provider_unavailable", "message": "The AI reader is unavailable for this statement layout. Try your bank’s CSV export (Date, Description, Amount or Money In/Out). No transactions were imported."})
 
             if not isinstance(parsed, dict):
                 raise HTTPException(422, "Statement parser returned an invalid result")
@@ -550,7 +580,7 @@ def build_router() -> APIRouter:
                         "date": str(t.get("date", ""))[:10],
                         "description": str(t.get("description", ""))[:200],
                         "merchant": (str(t["merchant"])[:120] if t.get("merchant") else None),
-                        "amount": float(t.get("amount", 0)),
+                        "amount": float(t["amount"]),
                         "category": str(t.get("category", "uncategorized")).lower(),
                         "is_income": bool(t.get("is_income")),
                         "confidence": float(t.get("confidence", 0.5)),
@@ -561,7 +591,7 @@ def build_router() -> APIRouter:
                     if not tx["date"] or not tx["description"].strip():
                         raise ValueError("Missing transaction date or description")
                     datetime.fromisoformat(tx["date"])
-                    if not math.isfinite(tx["amount"]):
+                    if not math.isfinite(tx["amount"]) or tx["amount"] == 0:
                         raise ValueError("Invalid amount")
                     clean.append(tx)
                 except (TypeError, ValueError, OverflowError, KeyError, AttributeError) as exc:
