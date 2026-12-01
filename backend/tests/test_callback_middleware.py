@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import sys
 from pathlib import Path
 from typing import cast
@@ -9,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from middleware import (
     ErrorMonitorMiddleware,
+    RedactedAccessLogFilter,
     connections_redirect_url,
     is_truelayer_callback_path,
 )
@@ -72,3 +74,15 @@ def test_error_monitor_keeps_json_for_other_failures():
     response = asyncio.run(middleware.dispatch(cast(Request, _Request("/api/health")), _raise_error))
 
     assert response.status_code == 500
+
+
+def test_access_log_redacts_query_parameters():
+    record = logging.LogRecord(
+        "uvicorn.access", logging.INFO, "test", 1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1", "GET", "/api/auth/google/callback?code=synthetic&state=synthetic", "1.1", 307),
+        None,
+    )
+    assert RedactedAccessLogFilter().filter(record)
+    assert "/api/auth/google/callback HTTP/1.1" in record.getMessage()
+    assert "synthetic" not in record.getMessage()
