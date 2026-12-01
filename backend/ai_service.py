@@ -75,14 +75,22 @@ async def _enforce_rate_limit(session, user: dict) -> None:
 
 
 def _pick_model(user: dict) -> tuple[str, str, str]:
-    configs = user.get("preferences", {}).get("ai_provider_configs", [])
+    configs = (user.get("preferences") or {}).get("ai_provider_configs", [])
     active = next((p for p in configs if p.get("is_default") and p.get("api_key")), None)
     if active:
-        return active.get("api_key"), active.get("model", "google/gemini-2.0-flash-lite-001"), active.get("provider", "openrouter")
-    key = os.environ.get("OPENROUTER_API_KEY", "")
-    if not key:
-        raise HTTPException(503, "AI is not configured. Add your own API key in Settings, or set OPENROUTER_API_KEY.")
-    return key, "google/gemini-2.0-flash-lite-001", "openrouter"
+        provider = active.get("provider", "openrouter")
+        model = active.get("model") or "openrouter/free"
+        # An OpenRouter key must never be sent to the Google API and vice versa.
+        if provider in ("google", "gemini"):
+            return active["api_key"], model, "google"
+        if provider == "openrouter":
+            return active["api_key"], model, "openrouter"
+        raise HTTPException(400, "This provider is not supported. Select OpenRouter or Gemini in AI settings.")
+    if os.environ.get("GEMINI_API_KEY"):
+        return "", os.environ.get("GEMINI_MODEL", "").strip() or "gemini-2.5-flash-lite", "google"
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return "", "openrouter/free", "openrouter"
+    raise HTTPException(503, "AI is not configured. Contact Penni support.")
 
 
 def build_router() -> APIRouter:
@@ -111,13 +119,13 @@ def build_router() -> APIRouter:
             completion_tokens = 0
             cost = 0.0
             try:
-                result = await call_llm(sys, clean_message, model=model, api_key=api_key,
-                                        json_mode=False, max_tokens=4096, temperature=0.7)
+                result = await call_llm(sys, clean_message, model=model, api_key=api_key or None,
+                                        provider_hint=provider_label, json_mode=False, max_tokens=4096, temperature=0.7)
                 response_text, used_provider, used_model, pt, ct, cst = result
                 prompt_tokens, completion_tokens, cost = pt, ct, cst
             except Exception as e:
-                logger.error(f"AI chat error: {e}")
-                raise HTTPException(500, f"AI provider error: {str(e)[:200]}")
+                logger.warning("AI chat provider failed: %s", type(e).__name__)
+                raise HTTPException(503, "The AI provider is currently unavailable. Please try again later.")
 
             if not response_text:
                 raise HTTPException(502, "AI provider returned an empty response")
@@ -182,8 +190,8 @@ def build_router() -> APIRouter:
 
     @router.get("/providers")
     async def list_providers(user: dict = Depends(get_current_user)):
-        return {"providers": user.get("ai_provider_configs", []),
-                "default": {"provider": "openrouter", "model": "google/gemini-2.0-flash-lite-001"}}
+        return {"providers": (user.get("preferences") or {}).get("ai_provider_configs", []),
+                "default": {"provider": "openrouter", "model": "openrouter/free"}}
 
     @router.post("/providers")
     async def add_provider(cfg: ProviderConfig, request: Request, user: dict = Depends(get_current_user)):
