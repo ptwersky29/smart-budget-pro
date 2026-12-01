@@ -109,7 +109,7 @@ def dashboard_app():
 
 def test_overview_matches_effective_transaction_lines(dashboard_app):
     app, maker, engine = dashboard_app
-    month_start = datetime.now(timezone.utc).replace(day=1)
+    month_start = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     month_end = (month_start + timedelta(days=40)).replace(day=1) - timedelta(days=1)
 
     async def run():
@@ -145,7 +145,7 @@ def test_overview_matches_effective_transaction_lines(dashboard_app):
     expected_spend = round(sum(-amount for amount in in_month if amount < 0), 2)
     expected_categories = {}
     for line in lines:
-        if line["date"] < month_start or line["date"] > month_end:
+        if line["date"] < month_start or line["date"] >= month_end + timedelta(days=1):
             continue
         if line["amount"] < 0:
             key = line["category"] or "uncategorized"
