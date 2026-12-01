@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal, cast
 from xml.sax.saxutils import escape
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -17,7 +17,7 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Table, TableStyle
+from reportlab.platypus import Flowable, Paragraph, SimpleDocTemplate, Table, TableStyle
 from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 
@@ -236,7 +236,7 @@ def pdf_bytes(data, title: str) -> bytes:
                            textColor=colors.HexColor(MUTED), spaceAfter=3)
     th = ParagraphStyle("th", parent=body, fontName="Helvetica-Bold", fontSize=7, leading=9)
     right = ParagraphStyle("right", parent=body, alignment=2)
-    story = [Paragraph(escape(title), heading)]
+    story: list[Flowable] = [Paragraph(escape(title), heading)]
     widths = {
         "Overview": [30, 51, 51, 50],
         "Categories": [22, 80, 40, 40],
@@ -274,16 +274,18 @@ def pdf_bytes(data, title: str) -> bytes:
             gbp = next((row for row in rows if row[0] == "GBP"), None)
             if gbp and max(gbp[1], gbp[2]) > 0:
                 chart = Drawing(480, 58)
+                # ReportLab's Rect keyword argument annotations are inaccurate.
+                rect = cast(Callable[..., Rect], Rect)
                 maximum = max(gbp[1], gbp[2])
                 for i, (label, value, color) in enumerate([
                     ("Income", gbp[1], "#198565"), ("Spending", gbp[2], ACCENT)
                 ]):
                     y = 34 - 23 * i
                     chart.add(String(0, y + 3, label, fontSize=9, fillColor=colors.HexColor(MUTED)))
-                    chart.add(Rect(75, y, 290, 11, fillColor=colors.HexColor(PALE), strokeColor=None))
-                    chart.add(Rect(75, y, float(value / maximum) * 290, 11, fillColor=colors.HexColor(color), strokeColor=None))
+                    chart.add(rect(75, y, 290, 11, fillColor=colors.HexColor(PALE), strokeColor=None))
+                    chart.add(rect(75, y, float(value / maximum) * 290, 11, fillColor=colors.HexColor(color), strokeColor=None))
                     chart.add(String(475, y + 3, f"GBP {value:,.2f}", textAnchor="end", fontSize=9, fillColor=colors.HexColor(INK)))
-                story.append(chart)
+                story.append(cast(Flowable, chart))
 
     def frame(canvas, document):
         canvas.saveState()

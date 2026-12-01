@@ -331,6 +331,14 @@ function demoResponse(config) {
 let _csrfToken = null;
 // One refresh request for all simultaneous 401 responses. Refresh tokens rotate.
 let refreshPromise = null;
+let authEpoch = 0;
+
+// Login/register/logout create a new session boundary. Older responses must
+// not clear or replace credentials belonging to the new session.
+export function invalidateAuthRequests() {
+  authEpoch += 1;
+  refreshPromise = null;
+}
 
 async function _ensureCsrf() {
   if (_csrfToken) return _csrfToken;
@@ -388,10 +396,12 @@ function wait(ms) {
 }
 
 async function refreshSession(originalRequest) {
+  const epoch = authEpoch;
+  if (originalRequest._authEpoch !== epoch) throw new axios.CanceledError("Stale authentication request");
   const hadCredentials = Boolean(getToken("access_token") || getToken("refresh_token"));
   try {
     if (!refreshPromise) {
-      refreshPromise = (async () => {
+      const pending = (async () => {
         const storedRt = getToken("refresh_token");
         const csrf = await _ensureCsrf();
         const refreshHeaders = {
@@ -403,6 +413,7 @@ async function refreshSession(originalRequest) {
           headers: refreshHeaders,
           timeout: API_TIMEOUT_MS,
         });
+        if (epoch !== authEpoch) throw new axios.CanceledError("Stale session refresh");
         if (response?.data?.access_token) {
           setToken("access_token", response.data.access_token, true);
         }
@@ -410,16 +421,18 @@ async function refreshSession(originalRequest) {
           setToken("refresh_token", response.data.refresh_token, true);
         }
         return response;
-      })().finally(() => { refreshPromise = null; });
+      })().finally(() => { if (refreshPromise === pending) refreshPromise = null; });
+      refreshPromise = pending;
     }
     await refreshPromise;
+    if (epoch !== authEpoch) throw new axios.CanceledError("Stale authentication request");
     return api(originalRequest);
   } catch (refreshError) {
     const status = refreshError?.response?.status;
     console.warn("[auth] session refresh failed", status);
     // Only an explicit auth rejection clears the session. A network blip must
     // not log the user out of an app they can still read offline.
-    if (status === 401 || status === 403) {
+    if (epoch === authEpoch && (status === 401 || status === 403)) {
       clearTokens();
       clearOfflineCache();
       if (hadCredentials && typeof window !== "undefined" &&
@@ -443,12 +456,13 @@ api.interceptors.request.use(async (config) => {
     delete config.headers.Authorization;
     return config;
   }
+  config._authEpoch = authEpoch;
   armSlowTimer(config);
   const token = getToken("access_token");
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
   }
-  if (!SAFE_METHODS.has(config.method?.toLowerCase())) {
+  if (!SAFE_METHODS.has(config.method?.toLowerCase()) && !token && !["/auth/login", "/auth/register", "/auth/forgot-password", "/auth/reset-password"].includes(config.url)) {
     const csrf = await _ensureCsrf();
     if (csrf) {
       config.headers["X-CSRF-Token"] = csrf;
@@ -475,7 +489,7 @@ api.interceptors.response.use(
     const originalRequest = error.config || {};
     const requestUrl = String(originalRequest.url || "");
 
-    if (isCanceled(error)) return Promise.reject(error);
+    if (isCanceled(error) || originalRequest._authEpoch !== authEpoch) return Promise.reject(error);
 
     // Real cached data only. Demo fixtures are scoped to demo mode above; a
     // logged-in user offline must never be shown invented balances.

@@ -37,6 +37,7 @@ from db import (
 from email_service import (
     EmailDeliveryError,
     EmailNotConfigured,
+    is_email_configured,
     send_password_reset_email_safe,
     send_verification_email,
     send_verification_email_safe,
@@ -832,13 +833,15 @@ def build_router() -> APIRouter:
 
     @router.post("/forgot-password")
     async def forgot_password(payload: ForgotPasswordIn, request: Request, background_tasks: BackgroundTasks):
+        if not is_email_configured():
+            raise HTTPException(503, "Password reset email is temporarily unavailable. Contact Penni support.")
         sm = request.app.state.db
         async with sm() as session:
             result = await session.execute(
                 select(User).where(User.email == payload.email.lower())
             )
             user = result.scalar_one_or_none()
-            if user:
+            if user and not user.disabled:
                 token = secrets.token_urlsafe(32)
                 reset = PasswordResetToken(
                     user_id=user.user_id,
@@ -887,7 +890,7 @@ def build_router() -> APIRouter:
         sm = request.app.state.db
         async with sm() as session:
             result = await session.execute(
-                select(PasswordResetToken).where(PasswordResetToken.token == payload.token)
+                select(PasswordResetToken).where(PasswordResetToken.token == payload.token).with_for_update()
             )
             rec = result.scalar_one_or_none()
             if not rec:
@@ -900,6 +903,8 @@ def build_router() -> APIRouter:
                 update(User).where(User.user_id == rec.user_id).values(
                     hashed_password=await hash_password_async(payload.new_password),
                     password_changed_at=datetime.now(timezone.utc),
+                    login_attempts=0,
+                    locked_until=None,
                 )
             )
             # Invalidate all existing sessions after password reset

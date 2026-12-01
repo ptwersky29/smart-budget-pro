@@ -117,9 +117,23 @@ async def call_llm(
     """Call LLM. Uses Gemini REST API when GEMINI_API_KEY is set, else OpenRouter.
     Returns (response_text, provider, model, prompt_toks, completion_toks, cost)."""
     gemini_key = api_key or os.environ.get("GEMINI_API_KEY", "")
-    if gemini_key:
-        return await _call_gemini(system, prompt, model, gemini_key,
-                                  max_tokens, temperature, json_mode)
+    # The generic free-router alias is not a valid Gemini REST model ID.
+    # Only Gemini/default requests go to Google; explicit other-provider
+    # models stay on OpenRouter. Keep the existing free router as fallback.
+    generic = model == "openrouter/free"
+    is_gemini = model.startswith(("gemini-", "google/gemini-"))
+    if gemini_key and (generic or is_gemini):
+        gemini_model = (os.environ.get("GEMINI_MODEL", "").strip() or "gemini-2.5-flash-lite") if generic else model
+        try:
+            result = await _call_gemini(system, prompt, gemini_model, gemini_key,
+                                        max_tokens, temperature, json_mode)
+            if not result[0] or not result[0].strip():
+                raise RuntimeError("Gemini returned an empty response")
+            return result
+        except (RuntimeError, httpx.HTTPError, ValueError) as exc:
+            if not generic or not os.environ.get("OPENROUTER_API_KEY"):
+                raise
+            logger.warning("Gemini unavailable; falling back to configured free router (%s)", type(exc).__name__)
 
     # OpenRouter fallback
     key = os.environ.get("OPENROUTER_API_KEY", "")
