@@ -338,6 +338,7 @@ let authEpoch = 0;
 export function invalidateAuthRequests() {
   authEpoch += 1;
   refreshPromise = null;
+  _csrfToken = null;
 }
 
 async function _ensureCsrf() {
@@ -403,7 +404,8 @@ async function refreshSession(originalRequest) {
     if (!refreshPromise) {
       const pending = (async () => {
         const storedRt = getToken("refresh_token");
-        const csrf = await _ensureCsrf();
+        if (!storedRt) _csrfToken = null;
+        const csrf = storedRt ? null : await _ensureCsrf();
         const refreshHeaders = {
           ...(storedRt ? { Authorization: `Bearer ${storedRt}` } : {}),
           ...(csrf ? { "X-CSRF-Token": csrf } : {}),
@@ -415,10 +417,10 @@ async function refreshSession(originalRequest) {
         });
         if (epoch !== authEpoch) throw new axios.CanceledError("Stale session refresh");
         if (response?.data?.access_token) {
-          setToken("access_token", response.data.access_token, true);
+          setToken("access_token", response.data.access_token, !storedRt || Boolean(localStorage.getItem("refresh_token")));
         }
         if (response?.data?.refresh_token) {
-          setToken("refresh_token", response.data.refresh_token, true);
+          setToken("refresh_token", response.data.refresh_token, !storedRt || Boolean(localStorage.getItem("refresh_token")));
         }
         return response;
       })().finally(() => { if (refreshPromise === pending) refreshPromise = null; });
@@ -432,7 +434,10 @@ async function refreshSession(originalRequest) {
     console.warn("[auth] session refresh failed", status);
     // Only an explicit auth rejection clears the session. A network blip must
     // not log the user out of an app they can still read offline.
-    if (epoch === authEpoch && (status === 401 || status === 403)) {
+    const errorCode = refreshError?.response?.data?.code;
+    const csrfFailure = errorCode === "csrf_missing" || errorCode === "csrf_mismatch";
+    if (csrfFailure) _csrfToken = null;
+    if (epoch === authEpoch && (status === 401 || (status === 403 && !csrfFailure))) {
       clearTokens();
       clearOfflineCache();
       if (hadCredentials && typeof window !== "undefined" &&
