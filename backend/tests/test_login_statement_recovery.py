@@ -65,8 +65,9 @@ def test_google_sign_in_token_claim_not_present_in_normal_or_refresh_tokens():
 
 
 def test_statement_timeout_switches_models(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setenv("STATEMENT_AI_MODEL", "test/model:free")
-    valid = ('{"currency":"GBP","transactions":[{"amount":-12.5}]}', "openrouter", "fallback", 1, 1, 0.0)
+    valid = ('{"currency":"GBP","transactions":[{"date":"2026-12-01","description":"Synthetic purchase","amount":-12.5}]}', "openrouter", "fallback", 1, 1, 0.0)
     with patch.object(llm, "call_llm", new_callable=AsyncMock, side_effect=[TimeoutError(), valid]) as provider:
         result = asyncio.run(_ai_parse_statement("synthetic statement"))
     assert result["transactions"][0]["amount"] == -12.5
