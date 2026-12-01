@@ -133,6 +133,10 @@ export default function Login() {
               {errors.password && <p className="text-xs text-ruby mt-1" role="alert">{errors.password}</p>}
             </div>
 
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              Originally signed up with Google? Use <Link to="/forgot-password" className="auth-inline-link text-primary hover:underline">Forgot password</Link> to create your Penni password for the same account.
+            </p>
+
             {/* Remember me */}
             <label className="auth-checkbox-row flex min-h-11 items-center gap-3 text-sm text-muted-foreground cursor-pointer">
               <input
