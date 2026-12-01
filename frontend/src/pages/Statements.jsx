@@ -71,11 +71,11 @@ export default function Statements() {
   const onFile = async (file) => {
     if (!file) return;
     if (file.size > 5 * 1024 * 1024) { toast.error("File too large (max 5 MB)"); return; }
-    setBusy(true); setCurrent(null);
+    setBusy(true); setCurrent(null); setEdits({}); setEditingCell(null);
     const form = new FormData();
     form.append("file", file);
     try {
-      const { data } = await api.post("/statements/upload", form);
+      const { data } = await api.post("/statements/upload", form, { timeout: 180000 });
       setCurrent(data);
       toast.success(`AI extracted ${data.transaction_count} transaction${data.transaction_count !== 1 ? "s" : ""}`);
       await loadHistory();
@@ -144,7 +144,7 @@ export default function Statements() {
         className={`rounded-2xl border-2 border-dashed p-6 text-center cursor-pointer transition-all focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary sm:p-10 ${dragging ? "border-emerald bg-emerald/5" : "border-border bg-card hover:border-emerald/50"}`}
       >
         <input ref={fileRef} type="file" accept=".csv,.pdf,application/pdf,text/csv" className="hidden"
-               onChange={(e) => onFile(e.target.files?.[0])} data-testid="statement-file-input" />
+               onChange={(e) => { const file = e.target.files?.[0]; e.target.value = ""; onFile(file); }} data-testid="statement-file-input" />
         {busy ? (
           <div className="space-y-4">
             <Skeleton className="h-14 w-14 rounded-2xl mx-auto" />
