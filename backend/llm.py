@@ -12,6 +12,17 @@ logger = logging.getLogger(__name__)
 OPENROUTER_API = "https://openrouter.ai/api/v1/chat/completions"
 GEMINI_API = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
+
+class LLMProviderError(RuntimeError):
+    """Sanitized failure, suitable for diagnostic logs without response bodies."""
+
+    def __init__(self, provider: str, reason: str, status: int | None = None):
+        self.provider = provider
+        self.reason = reason
+        self.status = status
+        super().__init__(f"{provider}: {reason}" + (f" ({status})" if status else ""))
+
+
 _llm_client: httpx.AsyncClient | None = None
 
 
@@ -76,15 +87,15 @@ async def _call_gemini(system: str, prompt: str, model: str, api_key: str,
     client = await get_llm_client()
     resp: httpx.Response | None = None
     for attempt in range(4):
-        resp = await client.post(url, params={"key": api_key}, json=payload)
+        resp = await client.post(url, headers={"x-goog-api-key": api_key}, json=payload)
         if resp.status_code == 429 and attempt < 3:
             wait = 2 ** attempt
             logger.warning(f"Gemini rate-limited (429), retrying in {wait}s (attempt {attempt + 1}/3)")
             await asyncio.sleep(wait)
             continue
         if resp.status_code != 200:
-            logger.error(f"Gemini error {resp.status_code}: {resp.text[:500]}")
-            raise RuntimeError(f"LLM call failed ({resp.status_code})")
+            logger.warning("Gemini request failed: status=%s model=%s", resp.status_code, model_id)
+            raise LLMProviderError("google", "rate_limited" if resp.status_code == 429 else "http_error", resp.status_code)
         break
     if resp is None:
         raise RuntimeError("LLM returned no HTTP response")
@@ -98,6 +109,12 @@ async def _call_gemini(system: str, prompt: str, model: str, api_key: str,
         text = ""
     if not text and data.get("candidates"):
         text = data["candidates"][0].get("output", "")
+    candidate = (data.get("candidates") or [{}])[0]
+    finish = candidate.get("finishReason")
+    if finish not in (None, "STOP"):
+        raise LLMProviderError("google", "incomplete_completion")
+    if not isinstance(text, str) or not text.strip():
+        raise LLMProviderError("google", "empty_content")
     usage = data.get("usageMetadata", {})
     prompt_tokens = usage.get("promptTokenCount", 0)
     completion_tokens = usage.get("candidatesTokenCount", 0)
@@ -113,16 +130,19 @@ async def call_llm(
     max_tokens: int = 4096,
     temperature: float = 0.1,
     json_mode: bool = True,
+    provider_hint: str | None = None,
+    strict_parameters: bool = False,
+    retry_rate_limit: bool = True,
 ) -> tuple[str, str, str, int, int, float]:
     """Call LLM. Uses Gemini REST API when GEMINI_API_KEY is set, else OpenRouter.
     Returns (response_text, provider, model, prompt_toks, completion_toks, cost)."""
-    gemini_key = api_key or os.environ.get("GEMINI_API_KEY", "")
+    gemini_key = (api_key if provider_hint in (None, "google", "gemini") else None) or os.environ.get("GEMINI_API_KEY", "")
     # The generic free-router alias is not a valid Gemini REST model ID.
     # Only Gemini/default requests go to Google; explicit other-provider
     # models stay on OpenRouter. Keep the existing free router as fallback.
     generic = model == "openrouter/free"
     is_gemini = model.startswith(("gemini-", "google/gemini-"))
-    if gemini_key and (generic or is_gemini):
+    if provider_hint != "openrouter" and gemini_key and (generic or is_gemini):
         gemini_model = (os.environ.get("GEMINI_MODEL", "").strip() or "gemini-2.5-flash-lite") if generic else model
         try:
             result = await _call_gemini(system, prompt, gemini_model, gemini_key,
@@ -136,7 +156,7 @@ async def call_llm(
             logger.warning("Gemini unavailable; falling back to configured free router (%s)", type(exc).__name__)
 
     # OpenRouter fallback
-    key = os.environ.get("OPENROUTER_API_KEY", "")
+    key = (api_key if provider_hint == "openrouter" else None) or os.environ.get("OPENROUTER_API_KEY", "")
     if not key:
         raise RuntimeError("No API key configured for LLM calls")
 
@@ -164,35 +184,49 @@ async def call_llm(
     }
     if json_mode:
         body["response_format"] = {"type": "json_object"}
+        if strict_parameters:
+            body["provider"] = {"require_parameters": True}
+    if strict_parameters and (or_model.endswith(":free") or or_model == "openrouter/free"):
+        body.setdefault("provider", {}).update({"max_price": {"prompt": 0, "completion": 0}})
 
     client = await get_llm_client()
     # Retry up to 3 times with exponential backoff on 429
     resp: httpx.Response | None = None
     for attempt in range(4):
         resp = await client.post(OPENROUTER_API, headers=headers, json=body)
-        if resp.status_code == 429 and attempt < 3:
+        if resp.status_code == 429 and attempt < 3 and retry_rate_limit:
             wait = 2 ** attempt
             logger.warning(f"LLM rate-limited (429), retrying in {wait}s (attempt {attempt + 1}/3)")
             await asyncio.sleep(wait)
             continue
         if resp.status_code != 200:
-            logger.error(f"OpenRouter error {resp.status_code}: {resp.text[:500]}")
-            raise RuntimeError(f"LLM call failed ({resp.status_code})")
+            logger.warning("OpenRouter request failed: status=%s model=%s", resp.status_code, or_model)
+            raise LLMProviderError("openrouter", "rate_limited" if resp.status_code == 429 else "http_error", resp.status_code)
         break
     if resp is None:
         raise RuntimeError("LLM returned no HTTP response")
     data = resp.json()
 
+    if not isinstance(data, dict) or data.get("error"):
+        raise LLMProviderError("openrouter", "response_error")
     choices = data.get("choices", [])
     if not choices:
-        raise RuntimeError("LLM returned no choices")
-
-    content = (choices[0].get("message", {}).get("content") or "")
+        raise LLMProviderError("openrouter", "no_choices")
+    choice = choices[0]
+    finish = choice.get("finish_reason")
+    if choice.get("error") or finish in ("error", "length", "content_filter", "tool_calls"):
+        raise LLMProviderError("openrouter", str(finish) if finish in ("error", "length", "content_filter", "tool_calls") else "choice_error")
+    content = (choice.get("message", {}).get("content") or "")
+    if not isinstance(content, str) or not content.strip():
+        raise LLMProviderError("openrouter", "empty_content")
     usage = data.get("usage", {})
     prompt_tokens = usage.get("prompt_tokens", 0)
     completion_tokens = usage.get("completion_tokens", 0)
     cost = estimate_cost(or_model, prompt_tokens, completion_tokens)
-    used_model = data.get("model", or_model)
+    used_model = data.get("model") or or_model
+    if or_model == "openrouter/free" or or_model.endswith(":free"):
+        cost = 0.0
+    logger.info("AI completion: provider=openrouter requested=%s used=%s finish=%s output_tokens=%s", or_model, used_model, finish, completion_tokens)
     provider = "openrouter"
     if "claude" in used_model:
         provider = "anthropic"
