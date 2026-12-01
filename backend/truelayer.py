@@ -12,6 +12,7 @@ from typing import Optional
 from urllib.parse import urlencode, urlparse
 
 import httpx
+from cryptography.exceptions import InvalidTag
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy import delete, func, select
@@ -248,7 +249,7 @@ async def _get_valid_token(session, conn: BankConnection, rejected_token: str | 
             try:
                 if hmac.compare_digest(_decrypt(sibling.refresh_token), previous_refresh):
                     same_consent.append(sibling)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, InvalidTag):
                 continue
         token_data = await _refresh_access_token(previous_refresh, session)
         encrypted_access = _encrypt(token_data["access_token"])
