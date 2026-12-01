@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useCallback } from "react";
-import { api } from "../lib/api";
+import { api, invalidateAuthRequests } from "../lib/api";
 import { cacheInvalidate } from "../lib/cache";
 import { setToken, clearTokens } from "../lib/storage";
 import { isPublicDemo, DEMO_USER } from "../lib/demoSession";
@@ -120,6 +120,7 @@ export const AuthProvider = ({ children }) => {
   const login = useCallback(async (email, password, rememberMe = false) => {
     const { data } = await api.post("/auth/login", { email: email.trim().toLowerCase(), password, remember_me: rememberMe });
     authGeneration.current += 1;
+    invalidateAuthRequests();
     if (retryRef.current) { clearTimeout(retryRef.current); retryRef.current = null; }
     if (data?.access_token) setToken("access_token", data.access_token, rememberMe);
     if (data?.refresh_token) setToken("refresh_token", data.refresh_token, rememberMe);
@@ -135,6 +136,7 @@ export const AuthProvider = ({ children }) => {
   const register = useCallback(async (payload) => {
     const { data } = await api.post("/auth/register", payload);
     authGeneration.current += 1;
+    invalidateAuthRequests();
     if (retryRef.current) { clearTimeout(retryRef.current); retryRef.current = null; }
     if (data?.access_token) setToken("access_token", data.access_token, true);
     if (data?.refresh_token) setToken("refresh_token", data.refresh_token, true);
@@ -168,6 +170,7 @@ export const AuthProvider = ({ children }) => {
       return;
     }
     authGeneration.current += 1;
+    invalidateAuthRequests();
     if (retryRef.current) { clearTimeout(retryRef.current); retryRef.current = null; }
     try { await api.post("/auth/logout"); } catch { /* server logout best-effort */ }
     clearTokens();
