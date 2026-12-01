@@ -82,7 +82,7 @@ async def verify_password_async(plain: str, hashed: str) -> bool:
     return await asyncio.to_thread(verify_password, plain, hashed)
 
 
-def create_access_token(user_id: str, email: str, jti: str | None = None) -> str:
+def create_access_token(user_id: str, email: str, jti: str | None = None, *, google_verified: bool = False) -> str:
     now = datetime.now(timezone.utc)
     payload = {
         "sub": user_id,
@@ -92,6 +92,8 @@ def create_access_token(user_id: str, email: str, jti: str | None = None) -> str
         "iat": int(now.timestamp()),
         "exp": now + timedelta(minutes=ACCESS_TOKEN_MINUTES),
     }
+    if google_verified:
+        payload["google_auth_at"] = int(now.timestamp())
     return pyjwt.encode(payload, _require_jwt_secret(), algorithm=JWT_ALGORITHM)
 
 
@@ -208,6 +210,8 @@ class UserOut(BaseModel):
     preferences: dict = Field(default_factory=dict)
     disabled: bool = False
     email_verified: bool = False
+    google_linked: bool = False
+    google_password_setup_available: bool = False
     created_at: Optional[str] = None
     access_token: Optional[str] = None
     refresh_token: Optional[str] = None
@@ -239,6 +243,7 @@ def _user_to_dict(u: User) -> dict:
         "preferences": u.preferences or {},
         "disabled": u.disabled or False,
         "email_verified": u.email_verified or False,
+        "google_linked": bool(u.google_sub),
     }
 
 
@@ -258,6 +263,15 @@ def _token_issued_before_password_change(payload: dict, user_obj: User) -> bool:
     except (TypeError, ValueError, OSError):
         return True
     return issued_dt < changed_at - timedelta(seconds=1)
+
+
+def _fresh_google_auth(payload: dict, user: User) -> bool:
+    if not user.google_sub or not user.email_verified:
+        return False
+    stamp = payload.get("google_auth_at")
+    if not isinstance(stamp, int):
+        return False
+    return 0 <= int(datetime.now(timezone.utc).timestamp()) - stamp <= 600
 
 
 async def get_current_user(request: Request) -> dict:
@@ -291,7 +305,9 @@ async def get_current_user(request: Request) -> dict:
                         if user.disabled:
                             raise HTTPException(403, "Account disabled")
                         request.state.user_id = user.user_id
-                        return _user_to_dict(user)
+                        profile = _user_to_dict(user)
+                        profile["google_password_setup_available"] = _fresh_google_auth(payload, user)
+                        return profile
             except pyjwt.ExpiredSignatureError:
                 pass
             except pyjwt.InvalidTokenError as e:
@@ -746,6 +762,11 @@ def build_router() -> APIRouter:
             if not state_record:
                 logger.warning("Google OAuth callback with invalid/expired state")
                 raise HTTPException(400, "Invalid state parameter")
+            expiry = state_record.expires_at
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+            if expiry <= datetime.now(timezone.utc):
+                raise HTTPException(400, "Expired state parameter")
             # Clean up used state
             await session.delete(state_record)
             await session.commit()
@@ -780,8 +801,8 @@ def build_router() -> APIRouter:
         name = info.get("name") or email.split("@")[0]
         picture = info.get("picture")
         google_sub = info.get("sub")
-        if not email:
-            raise HTTPException(400, "Google account has no email")
+        if not email or not google_sub or info.get("email_verified") is not True or info.get("iss") not in ("accounts.google.com", "https://accounts.google.com"):
+            raise HTTPException(400, "Google account identity could not be verified")
         async with sm() as session:
             result = await session.execute(select(User).where(User.email == email))
             user = result.scalar_one_or_none()
@@ -814,12 +835,15 @@ def build_router() -> APIRouter:
             else:
                 if picture and (not user.picture or user.picture != picture):
                     user.picture = picture
-                if google_sub and not user.google_sub:
+                if user.google_sub and user.google_sub != google_sub:
+                    raise HTTPException(403, "Google identity does not match the linked account")
+                if not user.google_sub:
                     user.google_sub = google_sub
+                user.email_verified = True
                 session.add(AuditLog(user_id=user.user_id, action="login", resource="auth",
                                      ip_address=ip, user_agent=ua, success=True))
                 await session.commit()
-            access = create_access_token(user.user_id, email)
+            access = create_access_token(user.user_id, email, google_verified=True)
             refresh = create_refresh_token(user.user_id)
             frontend_url = os.environ.get("FRONTEND_URL", "").rstrip("/")
             if not frontend_url:
@@ -881,6 +905,26 @@ def build_router() -> APIRouter:
             await session.commit()
             logger.info("Password changed for user %s", user["user_id"][:16])
             return {"ok": True}
+
+    @router.post("/set-google-password")
+    async def set_google_password(payload: ChangePasswordIn, request: Request, user: dict = Depends(get_current_user)):
+        if not user.get("google_password_setup_available"):
+            raise HTTPException(403, "Sign in with Google again before setting your password.")
+        valid, msg = validate_password(payload.new_password)
+        if not valid:
+            raise HTTPException(400, msg)
+        async with request.app.state.db() as session:
+            db_user = (await session.execute(select(User).where(User.user_id == user["user_id"]).with_for_update())).scalar_one_or_none()
+            if not db_user or db_user.disabled or not db_user.google_sub or not db_user.email_verified:
+                raise HTTPException(403, "Google account not verified")
+            db_user.hashed_password = await hash_password_async(payload.new_password)
+            db_user.password_changed_at = datetime.now(timezone.utc)
+            db_user.login_attempts = 0
+            db_user.locked_until = None
+            await session.execute(delete(UserSession).where(UserSession.user_id == db_user.user_id))
+            await session.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id == db_user.user_id))
+            await session.commit()
+        return {"ok": True}
 
     @router.post("/reset-password")
     async def reset_password(payload: ResetPasswordIn, request: Request):
