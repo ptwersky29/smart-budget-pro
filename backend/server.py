@@ -65,7 +65,7 @@ from db import (
     init_engine,
 )
 from exceptions import FinanceAIError
-from middleware import RequestContextMiddleware
+from middleware import RedactedAccessLogFilter, RequestContextMiddleware
 from rate_limit import CsrfProtectionMiddleware, RateLimiter, RateLimitMiddleware
 from security import _require_jwt_secret, generate_csrf_token
 
@@ -90,16 +90,6 @@ _handler.setFormatter(JsonFormatter() if os.environ.get("JSON_LOG") else logging
 ))
 logging.basicConfig(level=logging.INFO, handlers=[_handler])
 logger = logging.getLogger("financeai")
-
-
-class RedactedAccessLogFilter(logging.Filter):
-    """Keep routes/statuses useful without logging OAuth codes or query data."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        args = record.args
-        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
-            record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
-        return True
 
 
 logging.getLogger("uvicorn.access").addFilter(RedactedAccessLogFilter())
