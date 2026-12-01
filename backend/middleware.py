@@ -46,6 +46,16 @@ def _security_headers() -> dict[str, str]:
     }
 
 
+class RedactedAccessLogFilter(logging.Filter):
+    """Keep access route/status without logging OAuth codes or query data."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+            record.args = (*args[:2], args[2].partition("?")[0], *args[3:])
+        return True
+
+
 class RequestContextMiddleware:
     """One pure-ASGI pass for request ID, timing and security headers.
 

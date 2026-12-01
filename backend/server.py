@@ -65,7 +65,7 @@ from db import (
     init_engine,
 )
 from exceptions import FinanceAIError
-from middleware import RequestContextMiddleware
+from middleware import RedactedAccessLogFilter, RequestContextMiddleware
 from rate_limit import CsrfProtectionMiddleware, RateLimiter, RateLimitMiddleware
 from security import _require_jwt_secret, generate_csrf_token
 
@@ -90,6 +90,9 @@ _handler.setFormatter(JsonFormatter() if os.environ.get("JSON_LOG") else logging
 ))
 logging.basicConfig(level=logging.INFO, handlers=[_handler])
 logger = logging.getLogger("financeai")
+
+
+logging.getLogger("uvicorn.access").addFilter(RedactedAccessLogFilter())
 
 SENTRY_DSN = os.environ.get("SENTRY_DSN")
 if SENTRY_DSN:
@@ -142,7 +145,7 @@ async def root():
     return {"app": "FinanceAI", "status": "online"}
 
 
-@api.get("/health")
+@api.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     """Database-free liveness probe for uptime monitors and backend warm-up."""
     stripe_vars = [
@@ -193,7 +196,9 @@ async def ready():
 @api.get("/csrf-token")
 async def csrf_token(response: Response):
     token = generate_csrf_token()
-    response.set_cookie("csrf_token", token, httponly=True, samesite="lax", path="/")
+    secure = auth._cookie_secure()
+    response.set_cookie("csrf_token", token, httponly=True, secure=secure,
+                        samesite="none" if secure else "lax", path="/")
     return {"csrf_token": token}
 
 
