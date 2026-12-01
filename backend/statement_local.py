@@ -115,6 +115,8 @@ def _parse_explicit_pdf(text: str) -> dict | None:
                 ended = False
                 continue
             if not in_table or ended:
+                if ended and _DATE_PREFIX.match(line):
+                    return None
                 continue
             if re.match(r"^(?:closing balance|total transactions|end of statement)\b", lowered):
                 ended = True
@@ -144,8 +146,8 @@ def _parse_explicit_pdf(text: str) -> dict | None:
 
 # Running-balance statements can determine payment direction without guessing
 # whether a number appeared in the money-in or money-out column.
-_BALANCE_LABEL = re.compile(r"^\s*(?:opening balance|balance brought forward|balance b/f|previous balance|closing balance|balance carried forward|balance c/f)\b", re.I)
-_END_LABEL = re.compile(r"^\s*(?:closing balance|balance carried forward|balance c/f)\b", re.I)
+_BALANCE_LABEL = re.compile(r"^\s*(?:opening balance|balance at start|start balance|balance brought forward|balance b/f|previous balance|closing balance|balance at end|end balance|balance carried forward|balance c/f)\b", re.I)
+_END_LABEL = re.compile(r"^\s*(?:closing balance|balance at end|end balance|balance carried forward|balance c/f)\b", re.I)
 _MONEY_TOKEN = re.compile(r"(?<![\w.])([+-]?\s*£?\s*\d[\d,]*\.\d{2})(?:\s*(CR|DR))?(?![\w.])", re.I)
 _FULL_DATE = re.compile(r"^\s*(\d{1,2}[/-]\d{1,2}[/-]\d{4}|\d{4}-\d{2}-\d{2}|\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4})\s+(.+)$")
 
@@ -187,12 +189,14 @@ def _parse_running_balance_pdf(text: str) -> dict | None:
                     return None
                 header = True
                 continue
-            if _BALANCE_LABEL.match(line):
-                amounts = list(_MONEY_TOKEN.finditer(line))
+            dated = _FULL_DATE.fullmatch(line)
+            balance_line = dated.group(2) if dated else line
+            if _BALANCE_LABEL.match(balance_line):
+                amounts = list(_MONEY_TOKEN.finditer(balance_line))
                 if len(amounts) != 1:
                     return None
                 value = _balance_amount(amounts[0])
-                if _END_LABEL.match(line):
+                if _END_LABEL.match(balance_line):
                     if not started or balance != value or not transactions:
                         return None
                     ended = True
@@ -207,7 +211,7 @@ def _parse_running_balance_pdf(text: str) -> dict | None:
                 if ended and _FULL_DATE.match(line):
                     return None
                 continue
-            match = _FULL_DATE.fullmatch(line)
+            match = dated
             if not match:
                 return None
             when, rest = match.groups()
