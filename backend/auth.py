@@ -545,11 +545,8 @@ def build_router() -> APIRouter:
     @router.post("/refresh")
     async def refresh_token(request: Request, response: Response):
         # Accept token from cookie (browser) or Authorization header (localStorage)
-        token = request.cookies.get("refresh_token")
-        if not token:
-            auth = request.headers.get("Authorization", "")
-            if auth.startswith("Bearer "):
-                token = auth[7:]
+        auth = request.headers.get("Authorization", "")
+        token = auth[7:] if auth.startswith("Bearer ") else request.cookies.get("refresh_token")
         logger.info("refresh attempt: cookie=%s header=%s",
                     "yes" if request.cookies.get("refresh_token") else "no",
                     "yes" if request.headers.get("Authorization", "").startswith("Bearer ") else "no")
@@ -583,8 +580,9 @@ def build_router() -> APIRouter:
                 exp = datetime.fromtimestamp(payload["exp"], tz=timezone.utc) if payload.get("exp") else datetime.now(timezone.utc) + timedelta(days=7)
                 session.add(TokenBlacklist(jti=payload["jti"], expires_at=exp))
                 access = create_access_token(user.user_id, user.email)
-                refresh = create_refresh_token(user.user_id)
-                set_auth_cookies(response, access, refresh)
+                remember_me = (payload.get("exp", 0) - payload.get("iat", 0)) > REFRESH_TOKEN_DAYS * 86400 + 60
+                refresh = create_refresh_token(user.user_id, remember_me=remember_me)
+                set_auth_cookies(response, access, refresh, remember_me=remember_me)
                 await session.commit()
                 return {"ok": True, "access_token": access, "refresh_token": refresh}
         except pyjwt.PyJWTError:
